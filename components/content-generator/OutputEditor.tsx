@@ -8,6 +8,8 @@ import { Spinner } from '@/components/ui/Spinner';
 import { useToast } from '@/components/ui/Toaster';
 import { MarkdownContent } from '@/components/chat/MarkdownContent';
 import { ExportMenu } from './ExportMenu';
+import { ResponseFeedback } from '@/components/observability/ResponseFeedback';
+import { sendTraceSignal } from '@/lib/observability/client';
 import { ContentType, Tone, Channel } from '@/lib/types';
 
 export interface OutputMeta {
@@ -20,6 +22,7 @@ export interface OutputMeta {
 export function OutputEditor({
   content,
   provider,
+  traceId,
   meta,
   onChange,
   onRegenerate,
@@ -28,6 +31,7 @@ export function OutputEditor({
 }: {
   content: string;
   provider?: string;
+  traceId?: string;
   meta: OutputMeta;
   onChange: (value: string) => void;
   onRegenerate: () => void;
@@ -44,6 +48,7 @@ export function OutputEditor({
     try {
       await navigator.clipboard.writeText(content);
       toast('Copied to clipboard.', 'success');
+      sendTraceSignal(traceId, 'copied');
     } catch {
       toast('Could not copy to clipboard.', 'error');
     }
@@ -61,6 +66,7 @@ export function OutputEditor({
           tone: meta.tone,
           channel: meta.channel,
           output: content,
+          traceId,
         }),
       });
       if (!res.ok) {
@@ -94,7 +100,11 @@ export function OutputEditor({
             Copy
           </Button>
 
-          <ExportMenu filename={filenameBase} content={content} />
+          <ExportMenu
+            filename={filenameBase}
+            content={content}
+            onExported={() => sendTraceSignal(traceId, 'exported')}
+          />
 
           <Button variant="secondary" onClick={handleSave} disabled={saving}>
             {saving ? <Spinner /> : <i className="bi bi-save" aria-hidden="true" />}
@@ -171,6 +181,13 @@ export function OutputEditor({
           />
         )}
       </div>
+
+      {traceId && (
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs text-content-muted">Was this output useful?</span>
+          <ResponseFeedback key={traceId} traceId={traceId} />
+        </div>
+      )}
     </div>
   );
 }

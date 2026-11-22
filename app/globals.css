@@ -26,6 +26,13 @@
   /* Legacy named vars still referenced by .focus-ignite */
   --ignite-red: #ed1515;
   --ignite-red-light: #ed1515;
+
+  /* Data-viz series (validated categorical slots 1-2; dataviz palette). */
+  --viz-1: #2a78d6;
+  --viz-2: #eb6834;
+  --viz-critical: #d03b3b;
+  --viz-good: #0f8a4f;
+  --viz-grid: rgba(0, 0, 0, 0.08);
 }
 
 html.dark {
@@ -40,6 +47,12 @@ html.dark {
   --c-ignite-light: 255 77 77;
 
   --ignite-red-light: #ff4d4d;
+
+  --viz-1: #3987e5;
+  --viz-2: #d95926;
+  --viz-critical: #e66767;
+  --viz-good: #0ca30c;
+  --viz-grid: rgba(255, 255, 255, 0.08);
 }
 
 html,

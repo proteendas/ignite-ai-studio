@@ -197,6 +197,44 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   window_start TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Model observability: one row per model response (chat, agent, content
+-- generation). Captures the input/output pair, the retrieval context, timing
+-- spans, token/cost estimates, automatic quality flags, and explicit +
+-- implicit user feedback so responses can be reviewed, measured, and turned
+-- into evaluation / fine-tuning datasets.
+CREATE TABLE IF NOT EXISTS llm_traces (
+  id                TEXT PRIMARY KEY,
+  owner_id          TEXT NOT NULL,
+  feature           TEXT NOT NULL,
+  thread_id         TEXT,
+  route             TEXT,
+  mode              TEXT,
+  provider          TEXT,
+  model             TEXT,
+  temperature       DOUBLE PRECISION,
+  input             TEXT NOT NULL DEFAULT '',
+  output            TEXT NOT NULL DEFAULT '',
+  system_prompt     TEXT,
+  retrieval_json    JSONB,
+  spans_json        JSONB,
+  metadata          JSONB NOT NULL DEFAULT '{}'::jsonb,
+  prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  latency_ms        INTEGER NOT NULL DEFAULT 0,
+  ttft_ms           INTEGER,
+  cost_usd          DOUBLE PRECISION,
+  status            TEXT NOT NULL DEFAULT 'success',
+  error             TEXT,
+  flags             TEXT[] NOT NULL DEFAULT '{}',
+  rating            SMALLINT,
+  feedback_tags     TEXT[] NOT NULL DEFAULT '{}',
+  feedback_comment  TEXT,
+  expected_output   TEXT,
+  feedback_at       TIMESTAMPTZ,
+  signals           JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Demo structured-data tables for NL -> SQL routing.
 CREATE TABLE IF NOT EXISTS products (
   id       INTEGER PRIMARY KEY,
@@ -227,6 +265,8 @@ CREATE INDEX IF NOT EXISTS idx_connections_owner     ON user_connections(owner_i
 CREATE INDEX IF NOT EXISTS idx_auth_tokens_owner     ON auth_tokens(owner_id, kind);
 CREATE INDEX IF NOT EXISTS idx_request_logs_owner    ON request_logs(owner_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_error_logs_owner      ON error_logs(owner_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_traces_owner     ON llm_traces(owner_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_traces_rating    ON llm_traces(owner_id, rating) WHERE rating IS NOT NULL;
 `;
 
 /**

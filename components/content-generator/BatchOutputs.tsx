@@ -8,6 +8,8 @@ import { ContentType, Tone, Channel } from '@/lib/types';
 export interface BatchResult {
   channel: Channel;
   output: string;
+  /** Observability trace for this output (feedback + implicit signals). */
+  traceId?: string;
 }
 
 const CHANNEL_META: Record<Channel, { label: string; icon: string }> = {
@@ -85,6 +87,7 @@ export function BatchOutputs({
         key={activeResult.channel}
         content={activeResult.output}
         provider={provider}
+        traceId={activeResult.traceId}
         meta={{ documentId, contentType, tone, channel: activeResult.channel }}
         onChange={(value) => onOutputChange(activeResult.channel, value)}
         onRegenerate={() => onRegenerate(activeResult.channel)}

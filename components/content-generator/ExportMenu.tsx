@@ -17,9 +17,11 @@ export function ExportMenu({
   content,
   align = 'right',
   direction = 'down',
+  onExported,
 }: {
   filename: string;
   content: string;
+  onExported?: (fmt: ExportFormat) => void;
   align?: 'left' | 'right';
   direction?: 'up' | 'down';
 }) {
@@ -53,6 +55,7 @@ export function ExportMenu({
     try {
       await exportContent(fmt, filename, content);
       toast(`Exported as .${fmt}.`, 'success');
+      onExported?.(fmt);
     } catch {
       toast('Export failed.', 'error');
     } finally {

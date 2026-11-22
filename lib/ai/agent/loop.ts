@@ -4,6 +4,7 @@ import type { AgentActionView, ChatMessage } from '@/lib/types';
 import type { ToolDefinition, ToolResult } from '@/lib/ai/tools/types';
 import { getTool } from '@/lib/ai/tools/registry';
 import { buildAgentSystemPrompt } from './prompts';
+import { startTrace } from '@/lib/observability/tracer';
 import {
   getUserPreferences,
   insertAgentAction,
@@ -353,9 +354,30 @@ export function createAgentSseStream(opts: {
   return new ReadableStream<Uint8Array>({
     async start(controller) {
       controller.enqueue(sseEvent('meta', { provider: provider.id }));
+      // A trace is only persisted when this run produces a final answer (or
+      // fails); a run that pauses for HITL approval is resumed — and traced —
+      // by the decision route.
+      const trace = startTrace({
+        ownerId,
+        feature: 'agent',
+        route: 'agent',
+        mode: 'agent',
+        threadId,
+        input: state.originalMessage,
+        metadata: { resumed: state.step > 0, startStep: state.step },
+      });
+      trace.set({
+        provider: provider.id,
+        model: provider.chatModel,
+        systemPrompt: state.messages[0]?.role === 'system' ? state.messages[0].content : null,
+      });
+      const tools: string[] = [];
+      let steps = 0;
       try {
         for await (const event of runAgentLoop({ provider, ownerId, threadId, state })) {
           if (event.type === 'step') {
+            steps += 1;
+            if (event.tool) tools.push(event.tool);
             controller.enqueue(
               sseEvent('step', { index: event.index, thought: event.thought, tool: event.tool })
             );
@@ -374,13 +396,16 @@ export function createAgentSseStream(opts: {
               state.messages.reduce((n, m) => n + m.content.length, 0) / 4
             );
             const completionTokens = Math.ceil(text.length / 4);
+            trace.firstToken();
+            trace.set({ metadata: { steps, tools } });
+            await trace.finish({ output: text, promptTokens, completionTokens });
 
             await insertChatMessage({
               id: uuidv4(),
               threadId,
               role: 'assistant',
               content: text,
-              metaJson: JSON.stringify({ provider: provider.id, route: 'agent' }),
+              metaJson: JSON.stringify({ provider: provider.id, route: 'agent', traceId: trace.id }),
               tokenCount: completionTokens,
             });
             await recordUsage({
@@ -405,7 +430,9 @@ export function createAgentSseStream(opts: {
               provider: provider.id,
             });
 
-            controller.enqueue(sseEvent('done', { promptTokens, completionTokens }));
+            controller.enqueue(
+              sseEvent('done', { promptTokens, completionTokens, traceId: trace.id })
+            );
             controller.close();
             return;
           }
@@ -415,6 +442,8 @@ export function createAgentSseStream(opts: {
         controller.close();
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Agent loop failed.';
+        trace.set({ metadata: { steps, tools } });
+        await trace.finish({ status: 'error', error: msg });
         controller.enqueue(sseEvent('error', { error: msg }));
         controller.close();
       }

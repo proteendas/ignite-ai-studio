@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getServerSession } from 'next-auth';
 import { authOptions } from '@/lib/auth/config';
 import {
+  addTraceSignal,
   listGeneratedContent,
   saveGeneratedContent,
   type GeneratedContentRecord,
@@ -16,6 +17,8 @@ interface SaveContentBody {
   tone?: string;
   channel?: string;
   output?: string;
+  /** Trace of the generation being saved — recorded as an implicit positive signal. */
+  traceId?: string;
 }
 
 export async function GET() {
@@ -60,6 +63,10 @@ export async function POST(req: NextRequest) {
     channel,
     output,
   });
+
+  if (typeof body.traceId === 'string' && body.traceId) {
+    await addTraceSignal(body.traceId, ownerId, 'saved').catch(() => false);
+  }
 
   const saved: GeneratedContentRecord = {
     id,

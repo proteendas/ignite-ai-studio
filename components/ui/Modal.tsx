@@ -15,7 +15,10 @@ export function Modal({
   header,
   footer,
   children,
+  size = 'md',
 }: {
+  /** Panel width: md (48rem), lg (64rem), xl (80rem). */
+  size?: 'md' | 'lg' | 'xl';
   open: boolean;
   onClose: () => void;
   title: string;
@@ -59,7 +62,7 @@ export function Modal({
         aria-modal="true"
         aria-label={title}
         tabIndex={-1}
-        className="flex max-h-[90vh] w-full max-w-3xl flex-col overflow-hidden rounded-lg border border-surface-3 bg-surface-1 shadow-glow-sm outline-none"
+        className={`flex max-h-[90vh] w-full flex-col ${size === 'xl' ? 'max-w-7xl' : size === 'lg' ? 'max-w-5xl' : 'max-w-3xl'} overflow-hidden rounded-lg border border-surface-3 bg-surface-1 shadow-glow-sm outline-none`}
       >
         <div className="flex items-start justify-between gap-3 border-b border-surface-3 px-5 py-4">
           <div className="min-w-0 space-y-2">

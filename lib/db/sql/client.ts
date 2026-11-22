@@ -2,6 +2,19 @@ import { Pool, type PoolClient } from 'pg';
 import { env } from '@/lib/env';
 import type { DocumentRecord } from '@/lib/types';
 import { SCHEMA_SQL } from './schema';
+import {
+  QUALITY_FLAGS,
+  type ObservabilityMetrics,
+  type RetrievedChunk,
+  type TimeRange,
+  type TraceDetail,
+  type TraceFeature,
+  type TraceFilters,
+  type TraceSignal,
+  type TraceSpan,
+  type TraceStatus,
+  type TraceSummary,
+} from '@/lib/observability/shared';
 
 // ---------------------------------------------------------------------------
 // Connection pool
@@ -526,6 +539,7 @@ export async function deleteUserData(ownerId: string): Promise<void> {
     'error_logs',
     'activity_events',
     'auth_tokens',
+    'llm_traces',
   ];
 
   await transaction(async (client) => {
@@ -1549,4 +1563,507 @@ export async function consumeRateLimit(
 /** Housekeeping: drop buckets whose window closed over a day ago. */
 export async function purgeStaleRateLimits(): Promise<void> {
   await query(`DELETE FROM rate_limits WHERE window_start < now() - interval '1 day'`);
+}
+
+// ---------------------------------------------------------------------------
+// Model observability (llm_traces)
+// ---------------------------------------------------------------------------
+
+const RANGE_INTERVAL: Record<TimeRange, string> = {
+  '24h': '24 hours',
+  '7d': '7 days',
+  '30d': '30 days',
+  '90d': '90 days',
+};
+
+/** Flags that count a response as "needs attention" (severity high/medium). */
+const ATTENTION_FLAGS = Object.entries(QUALITY_FLAGS)
+  .filter(([, f]) => f.severity !== 'low')
+  .map(([k]) => k);
+
+/** Best retrieval similarity of a trace, as a SQL expression over llm_traces. */
+const TOP_SCORE_SQL = `(SELECT MAX((e->>'score')::float8)
+  FROM jsonb_array_elements(COALESCE(retrieval_json, '[]'::jsonb)) e)`;
+
+/**
+ * Builds the WHERE clause for trace queries. `window: 'previous'` selects the
+ * equally long period immediately before the current one (for deltas).
+ */
+function traceWhere(
+  ownerId: string,
+  f: TraceFilters,
+  window: 'current' | 'previous' = 'current'
+): { sql: string; params: unknown[] } {
+  const params: unknown[] = [ownerId, RANGE_INTERVAL[f.range] ?? RANGE_INTERVAL['7d']];
+  const clauses = ['owner_id = $1'];
+  if (window === 'current') {
+    clauses.push('created_at >= now() - $2::interval');
+  } else {
+    clauses.push('created_at >= now() - 2 * $2::interval', 'created_at < now() - $2::interval');
+  }
+  const add = (sql: (n: number) => string, value: unknown) => {
+    params.push(value);
+    clauses.push(sql(params.length));
+  };
+  if (f.feature) add((n) => `feature = $${n}`, f.feature);
+  if (f.provider) add((n) => `provider = $${n}`, f.provider);
+  if (window === 'current') {
+    if (f.status) add((n) => `status = $${n}`, f.status);
+    if (f.rating === 'up') clauses.push('rating = 1');
+    else if (f.rating === 'down') clauses.push('rating = -1');
+    else if (f.rating === 'unrated') clauses.push('rating IS NULL');
+    else if (f.rating === 'rated') clauses.push('rating IS NOT NULL');
+    if (f.flag === 'attention') add((n) => `flags && $${n}::text[]`, ATTENTION_FLAGS);
+    else if (f.flag) add((n) => `$${n} = ANY(flags)`, f.flag);
+    if (f.q && f.q.trim()) {
+      const like = `%${f.q.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+      add((n) => `(input ILIKE $${n} OR output ILIKE $${n})`, like);
+    }
+  }
+  return { sql: clauses.join(' AND '), params };
+}
+
+export async function insertTrace(t: {
+  id: string;
+  ownerId: string;
+  feature: TraceFeature;
+  threadId: string | null;
+  route: string | null;
+  mode: string | null;
+  provider: string | null;
+  model: string | null;
+  temperature: number | null;
+  input: string;
+  output: string;
+  systemPrompt: string | null;
+  retrieval: RetrievedChunk[] | null;
+  spans: TraceSpan[];
+  metadata: Record<string, unknown>;
+  promptTokens: number;
+  completionTokens: number;
+  latencyMs: number;
+  ttftMs: number | null;
+  costUsd: number | null;
+  status: TraceStatus;
+  error: string | null;
+  flags: string[];
+}): Promise<void> {
+  await query(
+    `INSERT INTO llm_traces (
+       id, owner_id, feature, thread_id, route, mode, provider, model, temperature,
+       input, output, system_prompt, retrieval_json, spans_json, metadata,
+       prompt_tokens, completion_tokens, latency_ms, ttft_ms, cost_usd, status, error, flags
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)`,
+    [
+      t.id,
+      t.ownerId,
+      t.feature,
+      t.threadId,
+      t.route,
+      t.mode,
+      t.provider,
+      t.model,
+      t.temperature,
+      t.input,
+      t.output,
+      t.systemPrompt,
+      t.retrieval ? JSON.stringify(t.retrieval) : null,
+      JSON.stringify(t.spans),
+      JSON.stringify(t.metadata),
+      Math.round(t.promptTokens),
+      Math.round(t.completionTokens),
+      Math.round(t.latencyMs),
+      t.ttftMs == null ? null : Math.round(t.ttftMs),
+      t.costUsd,
+      t.status,
+      t.error,
+      t.flags,
+    ]
+  );
+}
+
+function toNumOrNull(value: unknown): number | null {
+  return value == null ? null : toNum(value);
+}
+
+function mapTraceSummary(r: Record<string, unknown>): TraceSummary {
+  return {
+    id: String(r.id),
+    feature: r.feature as TraceFeature,
+    route: (r.route as string) ?? null,
+    mode: (r.mode as string) ?? null,
+    provider: (r.provider as string) ?? null,
+    model: (r.model as string) ?? null,
+    inputPreview: String(r.input_preview ?? r.input ?? ''),
+    outputPreview: String(r.output_preview ?? r.output ?? ''),
+    promptTokens: toNum(r.prompt_tokens),
+    completionTokens: toNum(r.completion_tokens),
+    latencyMs: toNum(r.latency_ms),
+    ttftMs: toNumOrNull(r.ttft_ms),
+    costUsd: toNumOrNull(r.cost_usd),
+    status: r.status as TraceStatus,
+    flags: (r.flags as string[]) ?? [],
+    rating: r.rating == null ? null : (toNum(r.rating) > 0 ? 1 : -1),
+    feedbackTags: (r.feedback_tags as string[]) ?? [],
+    topScore: toNumOrNull(r.top_score),
+    signals: (r.signals as TraceSummary['signals']) ?? {},
+    createdAt: toIso(r.created_at),
+  };
+}
+
+export async function listTraces(
+  ownerId: string,
+  filters: TraceFilters,
+  limit = 25,
+  offset = 0
+): Promise<{ traces: TraceSummary[]; total: number }> {
+  const { sql, params } = traceWhere(ownerId, filters);
+  const n = params.length;
+  const rows = await query(
+    `SELECT id, feature, route, mode, provider, model,
+            LEFT(input, 240) AS input_preview, LEFT(output, 240) AS output_preview,
+            prompt_tokens, completion_tokens, latency_ms, ttft_ms, cost_usd, status, flags,
+            rating, feedback_tags, signals, created_at, ${TOP_SCORE_SQL} AS top_score
+     FROM llm_traces WHERE ${sql}
+     ORDER BY created_at DESC LIMIT $${n + 1} OFFSET $${n + 2}`,
+    [...params, Math.min(Math.max(limit, 1), 200), Math.max(offset, 0)]
+  );
+  const total = await queryOne<{ n: number }>(
+    `SELECT COUNT(*)::int AS n FROM llm_traces WHERE ${sql}`,
+    params
+  );
+  return { traces: rows.map(mapTraceSummary), total: toNum(total?.n) };
+}
+
+export async function getTrace(id: string, ownerId: string): Promise<TraceDetail | null> {
+  const r = await queryOne(
+    `SELECT *, ${TOP_SCORE_SQL} AS top_score FROM llm_traces WHERE id = $1 AND owner_id = $2`,
+    [id, ownerId]
+  );
+  if (!r) return null;
+  const { inputPreview: _i, outputPreview: _o, ...summary } = mapTraceSummary(r);
+  void _i;
+  void _o;
+  return {
+    ...summary,
+    threadId: (r.thread_id as string) ?? null,
+    temperature: toNumOrNull(r.temperature),
+    input: String(r.input ?? ''),
+    output: String(r.output ?? ''),
+    systemPrompt: (r.system_prompt as string) ?? null,
+    retrieval: (r.retrieval_json as RetrievedChunk[]) ?? [],
+    spans: (r.spans_json as TraceSpan[]) ?? [],
+    metadata: (r.metadata as Record<string, unknown>) ?? {},
+    error: (r.error as string) ?? null,
+    feedbackComment: (r.feedback_comment as string) ?? null,
+    expectedOutput: (r.expected_output as string) ?? null,
+    feedbackAt: toIsoOrNull(r.feedback_at),
+  };
+}
+
+/**
+ * Applies explicit feedback. Only provided fields change; `rating: 0` clears
+ * the rating. Returns false when the trace does not exist for this owner.
+ */
+export async function updateTraceFeedback(
+  id: string,
+  ownerId: string,
+  fb: { rating?: -1 | 0 | 1; tags?: string[]; comment?: string | null; expectedOutput?: string | null }
+): Promise<boolean> {
+  const sets: string[] = [];
+  const params: unknown[] = [id, ownerId];
+  const set = (col: string, value: unknown) => {
+    params.push(value);
+    sets.push(`${col} = $${params.length}`);
+  };
+  if (fb.rating !== undefined) set('rating', fb.rating === 0 ? null : fb.rating);
+  if (fb.tags !== undefined) set('feedback_tags', fb.tags);
+  if (fb.comment !== undefined) set('feedback_comment', fb.comment || null);
+  if (fb.expectedOutput !== undefined) set('expected_output', fb.expectedOutput || null);
+  if (sets.length === 0) return true;
+  sets.push('feedback_at = now()');
+  const rows = await query(
+    `UPDATE llm_traces SET ${sets.join(', ')} WHERE id = $1 AND owner_id = $2 RETURNING id`,
+    params
+  );
+  return rows.length > 0;
+}
+
+/** Increments an implicit feedback counter (copied, regenerated, saved, exported). */
+export async function addTraceSignal(
+  id: string,
+  ownerId: string,
+  signal: TraceSignal
+): Promise<boolean> {
+  const rows = await query(
+    `UPDATE llm_traces
+     SET signals = jsonb_set(signals, ARRAY[$3::text], to_jsonb(COALESCE((signals->>$3)::int, 0) + 1))
+     WHERE id = $1 AND owner_id = $2 RETURNING id`,
+    [id, ownerId, signal]
+  );
+  return rows.length > 0;
+}
+
+/** Full trace rows (newest first) for dataset export. */
+export async function exportTraces(
+  ownerId: string,
+  filters: TraceFilters,
+  limit = 5000
+): Promise<TraceDetail[]> {
+  const { sql, params } = traceWhere(ownerId, filters);
+  const rows = await query(
+    `SELECT id FROM llm_traces WHERE ${sql} ORDER BY created_at DESC LIMIT $${params.length + 1}`,
+    [...params, limit]
+  );
+  const out: TraceDetail[] = [];
+  // Re-use getTrace's mapping; batched to keep memory flat on large exports.
+  for (let i = 0; i < rows.length; i += 200) {
+    const ids = rows.slice(i, i + 200).map((r) => String(r.id));
+    const batch = await query(
+      `SELECT *, ${TOP_SCORE_SQL} AS top_score FROM llm_traces
+       WHERE owner_id = $1 AND id = ANY($2::text[]) ORDER BY created_at DESC`,
+      [ownerId, ids]
+    );
+    for (const r of batch) {
+      const { inputPreview: _i, outputPreview: _o, ...summary } = mapTraceSummary(r);
+      void _i;
+      void _o;
+      out.push({
+        ...summary,
+        threadId: (r.thread_id as string) ?? null,
+        temperature: toNumOrNull(r.temperature),
+        input: String(r.input ?? ''),
+        output: String(r.output ?? ''),
+        systemPrompt: (r.system_prompt as string) ?? null,
+        retrieval: (r.retrieval_json as RetrievedChunk[]) ?? [],
+        spans: (r.spans_json as TraceSpan[]) ?? [],
+        metadata: (r.metadata as Record<string, unknown>) ?? {},
+        error: (r.error as string) ?? null,
+        feedbackComment: (r.feedback_comment as string) ?? null,
+        expectedOutput: (r.expected_output as string) ?? null,
+        feedbackAt: toIsoOrNull(r.feedback_at),
+      });
+    }
+  }
+  return out;
+}
+
+export async function getObservabilityMetrics(
+  ownerId: string,
+  filters: TraceFilters
+): Promise<ObservabilityMetrics> {
+  // Aggregates respect the time range + feature/provider only; trace-list
+  // filters (status, rating, flag, search) don't apply to the dashboard.
+  const base: TraceFilters = { range: filters.range, feature: filters.feature, provider: filters.provider };
+  const cur = traceWhere(ownerId, base);
+  const prev = traceWhere(ownerId, base, 'previous');
+  const attn = cur.params.length + 1;
+  const scoped = `(SELECT *, ${TOP_SCORE_SQL} AS top_score FROM llm_traces WHERE ${cur.sql})`;
+
+  const kpi = await queryOne(
+    `SELECT COUNT(*)::int AS requests,
+            COUNT(*) FILTER (WHERE status = 'error')::int AS errors,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'success') AS p50,
+            percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'success') AS p95,
+            AVG(ttft_ms) AS avg_ttft,
+            COALESCE(SUM(prompt_tokens), 0) AS pt,
+            COALESCE(SUM(completion_tokens), 0) AS ct,
+            COALESCE(SUM(cost_usd), 0) AS cost,
+            COUNT(rating)::int AS rated,
+            COUNT(*) FILTER (WHERE rating = 1)::int AS up,
+            COUNT(*) FILTER (WHERE rating = -1)::int AS down,
+            COUNT(*) FILTER (WHERE flags && $${attn}::text[])::int AS flagged,
+            COUNT(*) FILTER (WHERE feature = 'chat' AND route = 'document' AND status = 'success'
+                             AND NOT ('no_answer' = ANY(flags)))::int AS grounded,
+            COUNT(*) FILTER (WHERE feature = 'chat' AND route = 'document' AND status = 'success'
+                             AND NOT ('no_answer' = ANY(flags))
+                             AND NOT ('no_citations' = ANY(flags)))::int AS cited,
+            COUNT(*) FILTER (WHERE 'no_answer' = ANY(flags))::int AS no_answer,
+            AVG(top_score) AS avg_top,
+            COUNT(*) FILTER (WHERE 'low_retrieval' = ANY(flags))::int AS low_retrieval,
+            COUNT(*) FILTER (WHERE signals ? 'regenerated')::int AS regenerated,
+            COUNT(*) FILTER (WHERE signals ? 'copied')::int AS copied,
+            COUNT(*) FILTER (WHERE signals ? 'saved')::int AS saved
+     FROM ${scoped} t`,
+    [...cur.params, ATTENTION_FLAGS]
+  );
+
+  const prevRow = await queryOne(
+    `SELECT COUNT(*)::int AS requests,
+            COUNT(*) FILTER (WHERE status = 'error')::int AS errors,
+            percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'success') AS p95,
+            COUNT(*) FILTER (WHERE rating = 1)::int AS up,
+            COUNT(rating)::int AS rated
+     FROM llm_traces WHERE ${prev.sql}`,
+    prev.params
+  );
+
+  const granularity: 'hour' | 'day' = filters.range === '24h' ? 'hour' : 'day';
+  const g = cur.params.length + 1;
+  const series = await query(
+    `WITH buckets AS (
+       SELECT generate_series(
+         date_trunc($${g}, now() - $2::interval) + ('1 ' || $${g})::interval,
+         date_trunc($${g}, now()),
+         ('1 ' || $${g})::interval
+       ) AS bucket
+     )
+     SELECT b.bucket,
+            COUNT(t.id)::int AS requests,
+            COUNT(t.id) FILTER (WHERE t.status = 'error')::int AS errors,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY t.latency_ms) FILTER (WHERE t.status = 'success') AS p50,
+            percentile_cont(0.95) WITHIN GROUP (ORDER BY t.latency_ms) FILTER (WHERE t.status = 'success') AS p95,
+            COUNT(t.id) FILTER (WHERE t.rating = 1)::int AS up,
+            COUNT(t.id) FILTER (WHERE t.rating = -1)::int AS down
+     FROM buckets b
+     LEFT JOIN (SELECT * FROM llm_traces WHERE ${cur.sql}) t
+       ON date_trunc($${g}, t.created_at) = b.bucket
+     GROUP BY b.bucket ORDER BY b.bucket`,
+    [...cur.params, granularity]
+  );
+
+  const byModel = await query(
+    `SELECT COALESCE(provider, 'unknown') AS provider, COALESCE(model, 'unknown') AS model,
+            COUNT(*)::int AS requests,
+            COUNT(*) FILTER (WHERE status = 'error')::int AS errors,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'success') AS p50,
+            percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'success') AS p95,
+            AVG(prompt_tokens) AS apt, AVG(completion_tokens) AS act,
+            COALESCE(SUM(cost_usd), 0) AS cost,
+            COUNT(*) FILTER (WHERE rating = 1)::int AS up,
+            COUNT(*) FILTER (WHERE rating = -1)::int AS down
+     FROM llm_traces WHERE ${cur.sql}
+     GROUP BY 1, 2 ORDER BY requests DESC LIMIT 20`,
+    cur.params
+  );
+
+  const byRoute = await query(
+    `SELECT feature, COALESCE(route, '—') AS route,
+            COUNT(*)::int AS requests,
+            COUNT(*) FILTER (WHERE status = 'error')::int AS errors,
+            percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) FILTER (WHERE status = 'success') AS p95,
+            COUNT(*) FILTER (WHERE rating = 1)::int AS up,
+            COUNT(*) FILTER (WHERE rating = -1)::int AS down,
+            COUNT(*) FILTER (WHERE flags && $${attn}::text[])::int AS flagged
+     FROM llm_traces WHERE ${cur.sql}
+     GROUP BY 1, 2 ORDER BY requests DESC LIMIT 30`,
+    [...cur.params, ATTENTION_FLAGS]
+  );
+
+  const flags = await query(
+    `SELECT f AS flag, COUNT(*)::int AS count
+     FROM llm_traces, unnest(flags) AS f WHERE ${cur.sql}
+     GROUP BY f ORDER BY count DESC`,
+    cur.params
+  );
+
+  const tags = await query(
+    `SELECT tg AS tag, COUNT(*)::int AS count
+     FROM llm_traces, unnest(feedback_tags) AS tg WHERE ${cur.sql}
+     GROUP BY tg ORDER BY count DESC`,
+    cur.params
+  );
+
+  const histogram = await query(
+    `SELECT LEAST(GREATEST(FLOOR(top_score * 10), 0), 9)::int AS bucket, COUNT(*)::int AS count
+     FROM ${scoped} t WHERE top_score IS NOT NULL
+     GROUP BY 1 ORDER BY 1`,
+    cur.params
+  );
+
+  const topDocs = await query(
+    `SELECT e->>'filename' AS filename, COUNT(*)::int AS hits, AVG((e->>'score')::float8) AS avg_score
+     FROM llm_traces, jsonb_array_elements(COALESCE(retrieval_json, '[]'::jsonb)) AS e
+     WHERE ${cur.sql}
+     GROUP BY 1 ORDER BY hits DESC LIMIT 8`,
+    cur.params
+  );
+
+  const providers = await query<{ provider: string }>(
+    `SELECT DISTINCT provider FROM llm_traces
+     WHERE owner_id = $1 AND provider IS NOT NULL ORDER BY provider`,
+    [ownerId]
+  );
+
+  const embed = await queryOne(
+    `SELECT COALESCE(SUM(prompt_tokens), 0) AS n FROM usage_events
+     WHERE owner_id = $1 AND kind = 'embed' AND created_at >= now() - $2::interval`,
+    [ownerId, RANGE_INTERVAL[filters.range] ?? RANGE_INTERVAL['7d']]
+  );
+
+  return {
+    range: filters.range,
+    granularity,
+    kpis: {
+      requests: toNum(kpi?.requests),
+      errors: toNum(kpi?.errors),
+      p50LatencyMs: toNumOrNull(kpi?.p50),
+      p95LatencyMs: toNumOrNull(kpi?.p95),
+      avgTtftMs: toNumOrNull(kpi?.avg_ttft),
+      promptTokens: toNum(kpi?.pt),
+      completionTokens: toNum(kpi?.ct),
+      costUsd: toNum(kpi?.cost),
+      rated: toNum(kpi?.rated),
+      up: toNum(kpi?.up),
+      down: toNum(kpi?.down),
+      flagged: toNum(kpi?.flagged),
+      groundedAnswers: toNum(kpi?.grounded),
+      citedAnswers: toNum(kpi?.cited),
+      noAnswer: toNum(kpi?.no_answer),
+      avgTopScore: toNumOrNull(kpi?.avg_top),
+      lowRetrieval: toNum(kpi?.low_retrieval),
+      regenerated: toNum(kpi?.regenerated),
+      copied: toNum(kpi?.copied),
+      saved: toNum(kpi?.saved),
+    },
+    previous: {
+      requests: toNum(prevRow?.requests),
+      errors: toNum(prevRow?.errors),
+      p95LatencyMs: toNumOrNull(prevRow?.p95),
+      up: toNum(prevRow?.up),
+      rated: toNum(prevRow?.rated),
+    },
+    series: series.map((r) => ({
+      bucket: toIso(r.bucket),
+      requests: toNum(r.requests),
+      errors: toNum(r.errors),
+      p50: toNumOrNull(r.p50),
+      p95: toNumOrNull(r.p95),
+      up: toNum(r.up),
+      down: toNum(r.down),
+    })),
+    byModel: byModel.map((r) => ({
+      provider: String(r.provider),
+      model: String(r.model),
+      requests: toNum(r.requests),
+      errors: toNum(r.errors),
+      p50: toNumOrNull(r.p50),
+      p95: toNumOrNull(r.p95),
+      avgPromptTokens: Math.round(toNum(r.apt)),
+      avgCompletionTokens: Math.round(toNum(r.act)),
+      costUsd: toNum(r.cost),
+      up: toNum(r.up),
+      down: toNum(r.down),
+    })),
+    byRoute: byRoute.map((r) => ({
+      feature: r.feature as TraceFeature,
+      route: String(r.route),
+      requests: toNum(r.requests),
+      errors: toNum(r.errors),
+      p95: toNumOrNull(r.p95),
+      up: toNum(r.up),
+      down: toNum(r.down),
+      flagged: toNum(r.flagged),
+    })),
+    flags: flags.map((r) => ({ flag: String(r.flag), count: toNum(r.count) })),
+    feedbackTags: tags.map((r) => ({ tag: String(r.tag), count: toNum(r.count) })),
+    scoreHistogram: histogram.map((r) => ({ bucket: toNum(r.bucket), count: toNum(r.count) })),
+    topDocuments: topDocs.map((r) => ({
+      filename: String(r.filename ?? 'unknown'),
+      hits: toNum(r.hits),
+      avgScore: toNum(r.avg_score),
+    })),
+    providers: providers.map((r) => r.provider),
+    embeddingTokens: toNum(embed?.n),
+  };
 }

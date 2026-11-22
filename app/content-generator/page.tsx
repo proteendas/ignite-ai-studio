@@ -160,6 +160,7 @@ export default function ContentGeneratorPage() {
           channels: [channel],
           instructions: instructions.trim() || undefined,
           variation: true,
+          replacesTraceId: results.find((r) => r.channel === channel)?.traceId,
         }),
       });
       const data = (await res.json().catch(() => ({}))) as Partial<GenerateResponse> & {
@@ -174,7 +175,9 @@ export default function ContentGeneratorPage() {
       const fresh = data.results?.[0];
       if (fresh) {
         setResults((prev) =>
-          prev.map((r) => (r.channel === channel ? { ...r, output: fresh.output } : r))
+          prev.map((r) =>
+            r.channel === channel ? { ...r, output: fresh.output, traceId: fresh.traceId } : r
+          )
         );
         if (data.provider) setProvider(data.provider);
         toast(`Regenerated a variation for ${CHANNEL_LABEL[channel]}.`, 'success');

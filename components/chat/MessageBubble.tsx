@@ -5,6 +5,7 @@ import { CitationBadge } from './CitationBadge';
 import { CitationsPanel } from './CitationsPanel';
 import { MarkdownContent } from './MarkdownContent';
 import { ProviderBadge } from './ProviderBadge';
+import { ResponseFeedback } from '@/components/observability/ResponseFeedback';
 
 /** One inline agent progress line ("planning… using github_list_issues"). */
 export interface AgentStepView {
@@ -24,6 +25,8 @@ export interface DisplayMessage {
   isStreaming?: boolean;
   /** Informational notice (e.g. "upload a document first") — not an answer. */
   isNotice?: boolean;
+  /** Observability trace for this answer — enables feedback controls. */
+  traceId?: string;
 }
 
 function modeBadge(message: DisplayMessage) {
@@ -129,6 +132,14 @@ export function MessageBubble({ message }: { message: DisplayMessage }) {
             </div>
             <CitationsPanel citations={message.citations} />
           </>
+        )}
+
+        {!isUser && !message.isStreaming && message.content && (
+          <ResponseFeedback
+            traceId={message.traceId}
+            copyText={message.content}
+            className="-mb-1 mt-2 border-t border-surface-3/60 pt-1.5"
+          />
         )}
       </div>
     </div>

@@ -33,6 +33,7 @@ interface StoredMeta {
   route?: string;
   mode?: ChatMode;
   citations?: Citation[];
+  traceId?: string;
 }
 
 /** Payload carried by a single SSE `data:` line from /api/chat or /api/agent. */
@@ -49,6 +50,7 @@ interface SseFrameData {
   action?: AgentActionView;
   promptTokens?: number;
   completionTokens?: number;
+  traceId?: string;
 }
 
 interface UploadState {
@@ -91,6 +93,7 @@ function toDisplayMessages(apiMessages: ApiMessage[]): DisplayMessage[] {
         route: meta.route,
         mode: meta.mode,
         citations: meta.citations,
+        traceId: meta.traceId,
       };
     });
 }
@@ -213,6 +216,7 @@ export function ChatWindow({ activeThreadId, onThreadActivity }: ChatWindowProps
       let route = '';
       let msgMode: ChatMode = requestMode;
       let citations: Citation[] = [];
+      let traceId: string | undefined;
       let fullText = '';
       let errored = false;
       let awaitingApproval = false;
@@ -232,6 +236,7 @@ export function ChatWindow({ activeThreadId, onThreadActivity }: ChatWindowProps
           route: errored ? undefined : route,
           mode: errored ? undefined : msgMode,
           citations: errored ? undefined : citations,
+          traceId: errored ? undefined : traceId,
           steps: steps.length > 0 ? [...steps] : undefined,
           isStreaming: streaming,
         });
@@ -265,6 +270,7 @@ export function ChatWindow({ activeThreadId, onThreadActivity }: ChatWindowProps
             route = data.route ?? '';
             msgMode = data.mode ?? requestMode;
             citations = data.citations ?? [];
+            traceId = data.traceId ?? traceId;
           } else if (eventName === 'token') {
             fullText += data.text ?? '';
             render(true);
@@ -282,6 +288,7 @@ export function ChatWindow({ activeThreadId, onThreadActivity }: ChatWindowProps
               setAgentRefresh((n) => n + 1);
             }
           } else if (eventName === 'done') {
+            traceId = data.traceId ?? traceId;
             setSessionTokens(
               (t) => t + (data.promptTokens ?? 0) + (data.completionTokens ?? 0)
             );
@@ -379,12 +386,14 @@ export function ChatWindow({ activeThreadId, onThreadActivity }: ChatWindowProps
             needsClarification?: boolean;
             clarificationQuestion?: string;
             provider?: string;
+            traceId?: string;
           };
           if (data.needsClarification && data.clarificationQuestion) {
             replaceAssistant({
               role: 'assistant',
               content: data.clarificationQuestion,
               provider: data.provider,
+              traceId: data.traceId,
             });
             setClarification(data.clarificationQuestion);
           } else {

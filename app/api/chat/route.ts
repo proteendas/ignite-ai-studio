@@ -25,6 +25,7 @@ import {
   listDocumentsByOwner,
 } from '@/lib/db/sql/client';
 import { checkRateLimit } from '@/lib/rateLimit';
+import { startTrace } from '@/lib/observability/tracer';
 import { v4 as uuidv4 } from 'uuid';
 import { ChatMessage, ChatMode, Citation, Tone } from '@/lib/types';
 
@@ -189,13 +190,24 @@ export async function POST(req: NextRequest) {
     }
   }
 
+  const trace = startTrace({
+    ownerId,
+    feature: 'chat',
+    input: message,
+    threadId,
+    mode,
+    metadata: { tone, documentId: documentId ?? null },
+  });
+
   let provider;
   try {
     provider = await resolveProvider(ownerId);
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'No AI provider configured.';
+    await trace.finish({ status: 'error', error: msg });
     return NextResponse.json({ error: msg }, { status: 503 });
   }
+  trace.set({ provider: provider.id, model: provider.chatModel, temperature: 0.3 });
 
   // Internal calls (intent classification, clarification checks) go to the
   // provider's cheap tier; the concrete model is discovered from the API key.
@@ -203,7 +215,7 @@ export async function POST(req: NextRequest) {
 
   // Must complete before history is read, or the thread row may not exist yet.
   await ensureThread(threadId, ownerId);
-  const history = await getCompressedHistory(threadId, provider);
+  const history = await trace.span('history', () => getCompressedHistory(threadId, provider));
 
   try {
     let citations: Citation[] = [];
@@ -224,35 +236,45 @@ export async function POST(req: NextRequest) {
       // would route a document question to SQL or split it into sub-queries.
       // Go straight to retrieval — this also saves two LLM calls per message.
       route = 'document';
-      const result = await handleDocumentRoute(ownerId, message, tone, history, documentId);
+      const result = await trace.span('retrieval', () =>
+        handleDocumentRoute(ownerId, message, tone, history, documentId)
+      );
       finalMessages = result.messages;
       citations = result.citations;
     } else {
-      const clarification = await checkNeedsClarification(provider, message, lightOpts);
+      const clarification = await trace.span('clarification', () =>
+        checkNeedsClarification(provider, message, lightOpts)
+      );
       if (clarification.ambiguous && clarification.question) {
+        trace.set({ route: 'clarification' });
+        await trace.finish({ output: clarification.question });
         return NextResponse.json({
+          traceId: trace.id,
           needsClarification: true,
           clarificationQuestion: clarification.question,
           provider: provider.id,
         });
       }
 
-      const classification = await classifyIntent(provider, message, lightOpts);
+      const classification = await trace.span('intent', () =>
+        classifyIntent(provider, message, lightOpts)
+      );
       route = classification.route;
 
       if (classification.route === 'compound' && classification.subQueries) {
         const subAnswers: string[] = [];
         const allCitations: Citation[] = [];
 
-        for (const subQuery of classification.subQueries) {
-          const subClassification = await classifyIntent(provider, subQuery, lightOpts);
-
-          const { messages, citations: subCitations } =
-            subClassification.route === 'structured-data'
-              ? await handleStructuredDataRoute(provider, subQuery, tone, [])
-              : await handleDocumentRoute(ownerId, subQuery, tone, [], documentId);
-
-          const subAnswer = await provider.chat(messages, { temperature: 0.3 });
+        for (const [i, subQuery] of classification.subQueries.entries()) {
+          const { subAnswer, subCitations } = await trace.span(`sub-query ${i + 1}`, async () => {
+            const subClassification = await classifyIntent(provider, subQuery, lightOpts);
+            const { messages, citations: subCitations } =
+              subClassification.route === 'structured-data'
+                ? await handleStructuredDataRoute(provider, subQuery, tone, [])
+                : await handleDocumentRoute(ownerId, subQuery, tone, [], documentId);
+            const subAnswer = await provider.chat(messages, { temperature: 0.3 });
+            return { subAnswer, subCitations };
+          });
           subAnswers.push(`Q: ${subQuery}\nA: ${subAnswer}`);
           allCitations.push(...subCitations);
         }
@@ -272,33 +294,68 @@ export async function POST(req: NextRequest) {
           },
         ];
       } else if (classification.route === 'structured-data') {
-        const result = await handleStructuredDataRoute(provider, message, tone, history);
+        const result = await trace.span('sql', () =>
+          handleStructuredDataRoute(provider, message, tone, history)
+        );
         finalMessages = result.messages;
         citations = result.citations;
       } else {
         // Grounded mode always retrieves for document-shaped (and 'general'-
         // classified) questions — answers must come from the corpus.
-        const result = await handleDocumentRoute(ownerId, message, tone, history, documentId);
+        const result = await trace.span('retrieval', () =>
+          handleDocumentRoute(ownerId, message, tone, history, documentId)
+        );
         finalMessages = result.messages;
         citations = result.citations;
         route = 'document';
       }
     }
 
+    trace.set({
+      route,
+      systemPrompt: finalMessages[0]?.role === 'system' ? finalMessages[0].content : null,
+      retrieval:
+        citations.length > 0
+          ? citations.map((c) => ({
+              documentId: c.documentId,
+              filename: c.filename,
+              chunkIndex: c.chunkIndex,
+              score: c.score ?? 0,
+              snippet: c.snippet,
+            }))
+          : route === 'document'
+          ? []
+          : null,
+      metadata: { historyMessages: history.length },
+    });
+
     const stream = new ReadableStream<Uint8Array>({
       async start(controller) {
         controller.enqueue(
-          sseEvent('meta', { provider: provider.id, route, mode, citations })
+          sseEvent('meta', { provider: provider.id, route, mode, citations, traceId: trace.id })
         );
 
+        const promptTokens = Math.ceil(
+          finalMessages.reduce((n, m) => n + m.content.length, 0) / 4
+        );
         let fullText = '';
         try {
-          for await (const chunk of provider.chatStream(finalMessages, { temperature: 0.3 })) {
-            fullText += chunk;
-            controller.enqueue(sseEvent('token', { text: chunk }));
-          }
+          await trace.span('generation', async () => {
+            for await (const chunk of provider.chatStream(finalMessages, { temperature: 0.3 })) {
+              if (!fullText) trace.firstToken();
+              fullText += chunk;
+              controller.enqueue(sseEvent('token', { text: chunk }));
+            }
+          });
         } catch (streamErr) {
           const msg = streamErr instanceof Error ? streamErr.message : 'Streaming error.';
+          await trace.finish({
+            status: 'error',
+            error: msg,
+            output: fullText,
+            promptTokens,
+            completionTokens: estimateTokens(fullText),
+          });
           controller.enqueue(sseEvent('error', { error: msg }));
           controller.close();
           return;
@@ -313,15 +370,13 @@ export async function POST(req: NextRequest) {
           threadId,
           message,
           fullText,
-          JSON.stringify({ provider: provider.id, route, mode, citations }),
+          JSON.stringify({ provider: provider.id, route, mode, citations, traceId: trace.id }),
           documentRefs
         );
 
         // Usage + observability tracking (token counts estimated from text length).
-        const promptTokens = Math.ceil(
-          finalMessages.reduce((n, m) => n + m.content.length, 0) / 4
-        );
         const completionTokens = estimateTokens(fullText);
+        await trace.finish({ output: fullText, promptTokens, completionTokens });
         await recordUsage({
           id: uuidv4(),
           ownerId,
@@ -354,6 +409,7 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     console.error('Chat request failed:', err);
     const msg = err instanceof Error ? err.message : 'Unknown error.';
+    await trace.finish({ status: 'error', error: msg });
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }

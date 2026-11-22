@@ -4,7 +4,13 @@ import { authOptions } from '@/lib/auth/config';
 import { resolveProvider } from '@/lib/ai/providerAdapter';
 import { buildContentGenPrompt, MAX_CONTENT_INSTRUCTIONS } from '@/lib/ai/prompts';
 import { getVectorStore } from '@/lib/db/vector';
-import { getDocumentById, recordUsage, recordActivity } from '@/lib/db/sql/client';
+import {
+  addTraceSignal,
+  getDocumentById,
+  recordUsage,
+  recordActivity,
+} from '@/lib/db/sql/client';
+import { startTrace, type Trace } from '@/lib/observability/tracer';
 import { v4 as uuidv4 } from 'uuid';
 import { checkRateLimit } from '@/lib/rateLimit';
 import { ContentType, Tone, Channel } from '@/lib/types';
@@ -27,11 +33,14 @@ interface GenerateContentBody {
   variation?: boolean;
   /** Free-text description of what to write. Required when contentType is 'custom'. */
   instructions?: string;
+  /** Trace id of the output a regeneration replaces (recorded as an implicit negative signal). */
+  replacesTraceId?: string;
 }
 
 interface ChannelResult {
   channel: Channel;
   output: string;
+  traceId: string;
 }
 
 const MAX_CONTEXT_CHUNKS = 40;
@@ -150,6 +159,11 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: msg }, { status: 503 });
   }
 
+  if (variation && typeof body.replacesTraceId === 'string' && body.replacesTraceId) {
+    await addTraceSignal(body.replacesTraceId, ownerId, 'regenerated').catch(() => false);
+  }
+
+  let current: Trace | null = null;
   try {
     const vectorStore = getVectorStore();
     const allChunks = await vectorStore.getAllChunks(documentId, ownerId);
@@ -172,6 +186,27 @@ export async function POST(req: NextRequest) {
     const results: ChannelResult[] = [];
 
     for (const channel of channels) {
+      const trace = startTrace({
+        ownerId,
+        feature: 'generate',
+        route: contentType,
+        mode: channel,
+        input:
+          `Generate ${contentType} for ${channel} in a ${tone} tone from "${doc.filename}".` +
+          (instructions ? `\n\nInstructions: ${instructions}` : ''),
+        metadata: {
+          contentType,
+          channel,
+          tone,
+          documentId,
+          filename: doc.filename,
+          variation: !!variation,
+          instructions: instructions || null,
+          chunksUsed: usedChunks.length,
+          chunksTruncated: truncated,
+        },
+      });
+      current = trace;
       const systemPrompt = buildContentGenPrompt(contentType, tone, channel, instructions);
       const target =
         contentType === 'custom'
@@ -191,13 +226,25 @@ export async function POST(req: NextRequest) {
         .filter(Boolean)
         .join('\n\n');
 
-      const output = await provider.chat(
-        [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-        { temperature }
+      trace.set({
+        provider: provider.id,
+        model: provider.chatModel,
+        temperature,
+        systemPrompt,
+      });
+      const output = await trace.span('generation', () =>
+        provider.chat(
+          [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+          { temperature }
+        )
       );
+      const promptTokens = Math.ceil((systemPrompt.length + userPrompt.length) / 4);
+      const completionTokens = Math.ceil(output.length / 4);
+      await trace.finish({ output, promptTokens, completionTokens });
+      current = null;
 
       // Record usage + activity per channel so batch generations are fully
       // accounted for in the dashboard.
@@ -206,8 +253,8 @@ export async function POST(req: NextRequest) {
         ownerId,
         provider: provider.id,
         kind: 'generate',
-        promptTokens: Math.ceil((systemPrompt.length + userPrompt.length) / 4),
-        completionTokens: Math.ceil(output.length / 4),
+        promptTokens,
+        completionTokens,
       });
       await recordActivity({
         id: uuidv4(),
@@ -216,7 +263,7 @@ export async function POST(req: NextRequest) {
         summary: `Generated ${contentType} for ${channel} from "${doc.filename}"`,
       });
 
-      results.push({ channel, output });
+      results.push({ channel, output, traceId: trace.id });
     }
 
     if (isBatch) {
@@ -235,6 +282,7 @@ export async function POST(req: NextRequest) {
     const only = results[0];
     return NextResponse.json({
       output: only.output,
+      traceId: only.traceId,
       provider: provider.id,
       documentId,
       contentType,
@@ -246,6 +294,7 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     console.error('Content generation failed:', err);
     const msg = err instanceof Error ? err.message : 'Unknown error.';
+    if (current) await current.finish({ status: 'error', error: msg });
     return NextResponse.json({ error: msg }, { status: 500 });
   }
 }
