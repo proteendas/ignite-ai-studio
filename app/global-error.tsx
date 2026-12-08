@@ -29,7 +29,7 @@ export default function GlobalError({
           justifyContent: 'center',
           background: '#000',
           color: '#f5f5f5',
-          fontFamily: '-apple-system, Segoe UI, Roboto, sans-serif',
+          fontFamily: "'Plus Jakarta Sans', -apple-system, Segoe UI, Roboto, sans-serif",
           padding: 24,
         }}
       >
