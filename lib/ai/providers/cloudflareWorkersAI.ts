@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@/lib/types';
 import type { AIProvider, ChatOptions } from '../providerAdapter';
+import { providerHttpError } from '../providerError';
 
 const CHAT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 const EMBED_MODEL = '@cf/baai/bge-base-en-v1.5';
@@ -29,8 +30,7 @@ async function callChat(
   });
 
   if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`Cloudflare Workers AI error (${response.status}): ${errorBody}`);
+    throw providerHttpError('Cloudflare Workers AI error', response.status, await response.text());
   }
 
   const json = await response.json();
@@ -87,8 +87,7 @@ export function createCloudflareWorkersAIProvider(apiKeyOverride?: string): AIPr
       });
 
       if (!response.ok) {
-        const errorBody = await response.text();
-        throw new Error(`Cloudflare Workers AI embed error (${response.status}): ${errorBody}`);
+        throw providerHttpError('Cloudflare Workers AI embed error', response.status, await response.text());
       }
 
       const json = await response.json();

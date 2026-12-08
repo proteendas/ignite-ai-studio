@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@/lib/types';
 import type { AIProvider, ChatOptions } from '../providerAdapter';
+import { providerHttpError } from '../providerError';
 
 /**
  * Ollama provider — local AI with no API key. Talks to a locally running
@@ -78,7 +79,7 @@ async function embedBatch(texts: string[]): Promise<number[][]> {
         CALL_TIMEOUT_MS
       );
       if (!legacy.ok) {
-        throw new Error(`Ollama embeddings error (${legacy.status}): ${await legacy.text()}`);
+        throw providerHttpError('Ollama embeddings error', legacy.status, await legacy.text());
       }
       const json = await legacy.json();
       if (!Array.isArray(json?.embedding)) {
@@ -90,7 +91,7 @@ async function embedBatch(texts: string[]): Promise<number[][]> {
   }
 
   if (!res.ok) {
-    throw new Error(`Ollama embed error (${res.status}): ${await res.text()}`);
+    throw providerHttpError('Ollama embed error', res.status, await res.text());
   }
   const json = await res.json();
   if (!Array.isArray(json?.embeddings)) {
@@ -123,7 +124,7 @@ export function createOllamaProvider(): AIProvider {
         CALL_TIMEOUT_MS
       );
       if (!res.ok) {
-        throw new Error(`Ollama chat error (${res.status}): ${await res.text()}`);
+        throw providerHttpError('Ollama chat error', res.status, await res.text());
       }
       const json = await res.json();
       return json?.message?.content ?? '';
@@ -148,7 +149,7 @@ export function createOllamaProvider(): AIProvider {
         CALL_TIMEOUT_MS
       );
       if (!res.ok || !res.body) {
-        throw new Error(`Ollama chat error (${res.status}): ${await res.text()}`);
+        throw providerHttpError('Ollama chat error', res.status, await res.text());
       }
 
       // The streaming response is NDJSON: one JSON object per line.

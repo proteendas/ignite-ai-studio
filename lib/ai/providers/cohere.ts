@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@/lib/types';
 import type { AIProvider, ChatOptions } from '../providerAdapter';
+import { providerHttpError } from '../providerError';
 
 const CHAT_MODEL = 'command-r';
 const EMBED_MODEL = 'embed-english-v3.0';
@@ -33,8 +34,7 @@ async function callChat(
   });
 
   if (!response.ok) {
-    const errorBody = await response.text();
-    throw new Error(`Cohere chat API error (${response.status}): ${errorBody}`);
+    throw providerHttpError('Cohere chat API error', response.status, await response.text());
   }
 
   const json = await response.json();
@@ -90,8 +90,7 @@ export function createCohereProvider(apiKeyOverride?: string): AIProvider {
       });
 
       if (!response.ok) {
-        const errorBody = await response.text();
-        throw new Error(`Cohere embed API error (${response.status}): ${errorBody}`);
+        throw providerHttpError('Cohere embed API error', response.status, await response.text());
       }
 
       const json = await response.json();

@@ -3,6 +3,7 @@ import { resolveKeyForProvider } from './keyResolver';
 import { resolveConnectionType } from './providerAdapter';
 import { createOllamaProvider, ollamaEmbeddingModel } from './providers/ollama';
 import { getCachedEmbeddings, putCachedEmbeddings } from '@/lib/db/sql/client';
+import { cleanProviderError, providerHttpError } from './providerError';
 
 /**
  * Embeddings adapter (C6).
@@ -87,8 +88,7 @@ async function geminiEmbedOne(apiKey: string, model: string, text: string): Prom
     }),
   });
   if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`Gemini embed error (${res.status}): ${body}`);
+    throw providerHttpError('Gemini embed error', res.status, await res.text());
   }
   const json = await res.json();
   const values = json?.embedding?.values;
@@ -172,8 +172,7 @@ function createHuggingFaceEmbeddings(apiKey: string): EmbeddingsProvider {
         }
       );
       if (!res.ok) {
-        const body = await res.text();
-        throw new Error(`Hugging Face embed error (${res.status}): ${body}`);
+        throw providerHttpError('Hugging Face embed error', res.status, await res.text());
       }
       const json = await res.json();
       // feature-extraction returns number[][] for a batch of inputs.
@@ -292,7 +291,12 @@ export async function embedTexts(texts: string[], userId?: string): Promise<numb
   }
 
   if (misses.length > 0) {
-    const vectors = await provider.embed(misses.map((m) => m.text));
+    let vectors: number[][];
+    try {
+      vectors = await provider.embed(misses.map((m) => m.text));
+    } catch (err) {
+      throw cleanProviderError(provider.id, err);
+    }
     if (vectors.length !== misses.length) {
       throw new Error(
         `Embeddings provider "${provider.id}" returned ${vectors.length} vectors for ` +

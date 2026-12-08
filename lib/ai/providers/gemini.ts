@@ -1,5 +1,6 @@
 import type { ChatMessage } from '@/lib/types';
 import type { AIProvider, ChatOptions } from '../providerAdapter';
+import { providerHttpError } from '../providerError';
 
 const CHAT_MODEL = process.env.GEMINI_CHAT_MODEL || 'gemini-3.5-flash';
 // Google retires model aliases from v1beta over time (gemini-1.5-flash 404s
@@ -75,10 +76,7 @@ async function callGenerateContentOnce(
   });
 
   if (!response.ok) {
-    const errorBody = await response.text();
-    const error = new Error(`Gemini API error (${response.status}): ${errorBody}`);
-    (error as Error & { status?: number }).status = response.status;
-    throw error;
+    throw providerHttpError('Gemini API error', response.status, await response.text());
   }
 
   const json = await response.json();
@@ -155,8 +153,7 @@ export function createGeminiProvider(apiKeyOverride?: string): AIProvider {
         });
 
         if (!response.ok) {
-          const errorBody = await response.text();
-          throw new Error(`Gemini embed API error (${response.status}): ${errorBody}`);
+          throw providerHttpError('Gemini embed API error', response.status, await response.text());
         }
 
         const json = await response.json();

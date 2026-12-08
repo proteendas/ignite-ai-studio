@@ -8,6 +8,7 @@ import { createCloudflareWorkersAIProvider } from './providers/cloudflareWorkers
 import { createOllamaProvider } from './providers/ollama';
 import { resolveProviderKeys, type ResolvedKeys } from './keyResolver';
 import { getUserPreferences, type ConnectionType } from '@/lib/db/sql/client';
+import { cleanProviderError } from './providerError';
 
 export type { ConnectionType };
 
@@ -215,7 +216,7 @@ export function withFallback(getProviders: () => AIProvider[]): AIProvider {
         try {
           return await provider.chat(messages, opts);
         } catch (err) {
-          lastError = err;
+          lastError = cleanProviderError(provider.id, err);
         }
       }
       throw new Error(
@@ -247,7 +248,7 @@ export function withFallback(getProviders: () => AIProvider[]): AIProvider {
           }
           return;
         } catch (err) {
-          lastError = err;
+          lastError = cleanProviderError(provider.id, err);
         }
       }
       throw new Error(
@@ -263,7 +264,7 @@ export function withFallback(getProviders: () => AIProvider[]): AIProvider {
         try {
           return await provider.embed(texts);
         } catch (err) {
-          lastError = err;
+          lastError = cleanProviderError(provider.id, err);
         }
       }
       throw new Error(
@@ -332,12 +333,14 @@ export async function resolveProvider(userId?: string): Promise<AIProvider> {
  */
 function localModeProvider(): AIProvider {
   const inner = createOllamaProvider();
-  const contextualize = (err: unknown): Error =>
-    new Error(
+  const contextualize = (raw: unknown): Error => {
+    const err = cleanProviderError(inner.id, raw);
+    return new Error(
       `Connection type is set to "local" but the local Ollama server failed: ${
         err instanceof Error ? err.message : String(err)
       } Switch the connection type to "cloud" or "auto" in Settings to use a cloud provider instead.`
     );
+  };
 
   return {
     id: inner.id,
